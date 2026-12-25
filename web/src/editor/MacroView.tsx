@@ -4,7 +4,7 @@
 
 import { t as tr } from '../i18n'
 import { useEffect, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { ArrowLeft, ArrowUpDown, CalendarRange, CheckSquare, ChevronRight, CircleDot, Clock, Columns3, Download, ExternalLink, Eye, EyeOff, FilePlus2, FileText, GripVertical, List, ListFilter, ListTree, Milestone, MoreHorizontal, Paperclip, Plus, Puzzle, Search, SlidersHorizontal, Table2, Tag, Trash2, X } from 'lucide-react'
 import TemplatePicker from '../components/TemplatePicker'
@@ -12,6 +12,7 @@ import { useToast } from '../ui'
 import { api, formatBytes, formatDate, formatDateOnly, type Attachment, type Page, type PageProperty } from '../api'
 import { PropertyValue } from '../components/PageProperties'
 import { LineIcon, parseSymbol } from '../icons'
+import { TableScrollbar } from './TableScrollbar'
 
 type Params = Record<string, string>
 
@@ -292,8 +293,24 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
     }
     await qc.invalidateQueries({ queryKey })
   }
+  // the browser's own scrollbar is below the longest column, often out of view
+  const board = useRef<HTMLDivElement>(null)
+  const checkWidth = useRef(() => {})
+  useEffect(() => {
+    const el = board.current!
+    const bar = new TableScrollbar(el)
+    checkWidth.current = () => bar.setActive(el.scrollWidth > el.clientWidth + 1)
+    const size = new ResizeObserver(() => checkWidth.current())
+    size.observe(el)
+    return () => {
+      size.disconnect()
+      bar.destroy()
+    }
+  }, [])
+  // columns come and go in a board of the same size
+  useEffect(() => checkWidth.current())
   return (
-    <div className="props-board">
+    <div className="props-board" ref={board}>
       {shown.map(({ name, color }) => {
         const cards = rows.filter((r) => isIn(r, name))
         return (
@@ -412,6 +429,8 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
         `/reports/properties?${qs({ labels: spec.labels.join(','), spaces: spec.spaces.join(','), where: where || undefined, parent, max, sort: 'title' })}`,
       ),
     enabled,
+    // while another filter or view loads: settings changed meanwhile are saved with the known columns
+    placeholderData: keepPreviousData,
   })
   const headings = csv(view.headings)
   const columns = headings.length ? headings : (q.data?.columns ?? []).slice(0, 8)
