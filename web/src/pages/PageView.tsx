@@ -548,6 +548,7 @@ export default function PageView({ pageId }: { pageId?: string } = {}) {
           <Editor
             key={p.id}
             pageId={p.id}
+            content={p.content}
             user={user}
             editable={editing}
             onPresence={onPresence}

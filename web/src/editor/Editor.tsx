@@ -1,7 +1,7 @@
 import { t as tr } from '../i18n'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEditor, EditorContent, type Editor as TEditor } from '@tiptap/react'
 import { BubbleMenu } from '@tiptap/react/menus'
 import TextStyleMenu from './TextStyleMenu'
@@ -17,7 +17,7 @@ import { WebsocketProvider } from 'y-websocket'
 import 'katex/dist/katex.min.css'
 import { Bold, Italic, Underline, Strikethrough, Code, Link as LinkIcon, Link2, Highlighter, MessageSquarePlus, Heading2, List, GripVertical, PanelTopOpen } from 'lucide-react'
 import type { Node as PMNode } from '@tiptap/pm/model'
-import { api, initials, userColor, type Attachment, type Comment, type InlineComment, type User } from '../api'
+import { api, initials, userColor, type Attachment, type Comment, type InlineComment, type Page, type PmNode, type User } from '../api'
 import { contentExtensions } from './extensions'
 import { issueRef } from './nodes'
 import { EmoticonSuggest, PageLinkSuggest, SlashCommand, mentionSuggestion, slashItems } from './suggest'
@@ -73,6 +73,8 @@ export interface Presence {
 
 interface Props {
   pageId: string
+  /** the page's content as the server last sent it: shown read-only until the live document is there */
+  content: PmNode
   user: User | null
   editable: boolean
   onPresence?: (users: Presence[]) => void
@@ -108,10 +110,15 @@ interface Live {
 }
 
 /** Opens the connection in an effect, not while rendering: React may throw a render away before it
- *  is on the page (Firefox does so on every page), and nobody would close that one's connection. */
+ *  is on the page (Firefox does so on every page), and nobody would close that one's connection.
+ *  The connection can take long to open; until the first sync the page's stored content is there to
+ *  read. It must never get into the live document: Yjs would add it to the server's copy. */
 export default function Editor(props: Props) {
   const { pageId } = props
   const [live, setLive] = useState<Live | null>(null)
+  const [synced, setSynced] = useState(false)
+  const onFirstSync = useCallback(() => setSynced(true), [])
+  const previewRevealed = useRef(0)
   useEffect(() => {
     const ydoc = new Y.Doc()
     const proto = location.protocol === 'https:' ? 'wss' : 'ws'
@@ -119,25 +126,124 @@ export default function Editor(props: Props) {
     setLive({ ydoc, provider })
     return () => {
       setLive(null)
+      setSynced(false)
       provider.destroy()
       ydoc.destroy()
     }
   }, [pageId])
-  return live ? <LiveEditor {...props} {...live} /> : <Loading />
+  return (
+    <>
+      {!synced && <Preview {...props} provider={live?.provider} revealed={previewRevealed} />}
+      {live && <LiveEditor {...props} {...live} synced={synced} onFirstSync={onFirstSync} previewRevealed={previewRevealed} />}
+    </>
+  )
 }
 
-function Loading({ text = tr('Loading document…') }: { text?: string }) {
+/** Following links and mentions in page content. */
+function useContentLinks(editor: TEditor | null) {
+  const navigate = useNavigate()
+  const openHref = (href: string) => {
+    if (href.startsWith('/') && !href.startsWith('/api/')) navigate(href)
+    else if (href.startsWith('#')) {
+      if (editor && revealAnchor(editor.view, href)) history.replaceState(history.state, '', href)
+    }
+    else window.open(href, '_blank', 'noopener,noreferrer')
+  }
+  const onLinkClick = (e: React.MouseEvent) => {
+    const target = e.target as HTMLElement
+    // @mentions open the person's profile (while editing: Ctrl/Cmd+click, like links)
+    const mention = target.closest('[data-type="mention"]') as HTMLElement | null
+    if (mention?.dataset.id && (!editor?.isEditable || e.metaKey || e.ctrlKey)) {
+      e.preventDefault()
+      navigate(`/people/${mention.dataset.id}`)
+      return
+    }
+    const a = target.closest('a') as HTMLAnchorElement | null
+    if (!a || !a.getAttribute('href')) return
+    const href = a.getAttribute('href')!
+    if (editor?.isEditable && !(e.metaKey || e.ctrlKey)) return // editing: Ctrl/Cmd+click follows links (or the link menu)
+    e.preventDefault()
+    openHref(href)
+  }
+  return { openHref, onLinkClick }
+}
+
+/** The stored content, read-only, while the live document isn't there yet. */
+function Preview({ pageId, content, editable, highlightBlocks, provider, revealed }: Props & { provider?: WebsocketProvider; revealed: React.RefObject<number> }) {
+  const json = JSON.stringify(content)
+  const editor = useEditor(
+    {
+      editable: false,
+      extensions: [...contentExtensions(pageId, { readOnly: true }), HeadingIds, ChangeHighlights],
+      content: JSON.parse(json),
+      enableContentCheck: true,
+      onContentError: () => {},
+      editorProps: { attributes: { 'aria-label': tr('Page content') } },
+    },
+    [pageId],
+  )
+  // a page that was open before shows its cached content first, then the server's answer
+  const shown = useRef(json)
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || shown.current === json) return
+    shown.current = json
+    editor.commands.setContent(JSON.parse(json), { emitUpdate: false })
+  }, [editor, json])
+  const highlightKey = (highlightBlocks ?? []).join(',')
+  useEffect(() => {
+    if (editor && highlightKey) setChangeHighlights(editor, highlightKey.split(','))
+  }, [editor, highlightKey])
+  const { hash } = useLocation()
+  useEffect(() => {
+    if (!hash || !editor) return
+    const t = setTimeout(() => {
+      if (revealAnchor(editor.view, hash)) revealed.current = Date.now()
+    }, 60)
+    return () => clearTimeout(t)
+  }, [hash, editor, revealed])
+  const { onLinkClick } = useContentLinks(editor)
   return (
-    <div className="row faint" style={{ padding: '12px 0' }}>
-      <div className="spinner" /> {text}
+    <div onClick={onLinkClick} className="editor-root">
+      {editable && <WaitingToolbar provider={provider} />}
+      <EditorContent editor={editor} />
     </div>
   )
 }
 
-function LiveEditor({ pageId, user, editable, onPresence, onSynced, onCommentClick, onRequestComment, onStats, highlightBlocks, ydoc, provider }: Props & Live) {
-  const navigate = useNavigate()
-  const [synced, setSynced] = useState(false)
-  const [status, setStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting')
+/** Keeps the toolbar's place, so the text doesn't move when it appears, and says after a moment
+ *  why the page can't be edited yet. */
+function WaitingToolbar({ provider }: { provider?: WebsocketProvider }) {
+  const [slow, setSlow] = useState(false)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    const t = setTimeout(() => setSlow(true), 1000)
+    return () => clearTimeout(t)
+  }, [])
+  useEffect(() => {
+    if (!provider) return
+    const onStatus = ({ status }: { status: string }) => {
+      if (status === 'disconnected') setFailed(true)
+    }
+    provider.on('status', onStatus)
+    return () => provider.off('status', onStatus)
+  }, [provider])
+  if (!slow && toolbarHidden()) return null
+  return (
+    <div className={`editor-toolbar editor-toolbar-waiting${slow ? ' slow' : ''}`} role="status">
+      {slow && <><div className="spinner" /> {failed ? tr('Reconnecting…') : tr('Connecting…')}</>}
+    </div>
+  )
+}
+
+interface LiveProps extends Props, Live {
+  /** the document has the server's state */
+  synced: boolean
+  onFirstSync: () => void
+  /** when the preview scrolled to the address's anchor (0: it didn't) */
+  previewRevealed: React.RefObject<number>
+}
+
+function LiveEditor({ pageId, user, editable, onPresence, onSynced, onCommentClick, onRequestComment, onStats, highlightBlocks, ydoc, provider, synced, onFirstSync, previewRevealed }: LiveProps) {
   const comments = useQuery({
     queryKey: ['comments', pageId],
     queryFn: () => api.get<Comment[]>(`/pages/${pageId}/comments`),
@@ -233,6 +339,17 @@ function LiveEditor({ pageId, user, editable, onPresence, onSynced, onCommentCli
   )
   editorRef.current = editor
 
+  // coming back to this page soon shows the cached answer first: it should have the latest text
+  const qc = useQueryClient()
+  useEffect(() => {
+    if (!editor || !synced) return
+    return () => {
+      const key = ['page', pageId]
+      const content = editor.getJSON() as PmNode
+      qc.setQueryData<Page>(key, (page) => page && { ...page, content }, { updatedAt: qc.getQueryState(key)?.dataUpdatedAt })
+    }
+  }, [editor, synced, pageId, qc])
+
   useEffect(() => {
     if (editor && synced && comments.data) {
       editor.view.dispatch(editor.state.tr.setMeta(inlineCommentsKey, comments.data))
@@ -251,16 +368,14 @@ function LiveEditor({ pageId, user, editable, onPresence, onSynced, onCommentCli
   useEffect(() => {
     const onSync = (isSynced: boolean) => {
       if (isSynced) {
-        setSynced(true)
+        onFirstSync()
         if (editor) {
           onSynced?.(editor)
           onStats?.(editor.storage.characterCount.words())
         }
       }
     }
-    const onStatus = ({ status }: { status: 'connecting' | 'connected' | 'disconnected' }) => setStatus(status)
     provider.on('sync', onSync)
-    provider.on('status', onStatus)
     const aw = provider.awareness
     const onAw = () => {
       const list: Presence[] = []
@@ -275,17 +390,16 @@ function LiveEditor({ pageId, user, editable, onPresence, onSynced, onCommentCli
     onAw()
     return () => {
       provider.off('sync', onSync)
-      provider.off('status', onStatus)
       aw.off('change', onAw)
     }
-  }, [provider, editor, onPresence, onSynced, onStats])
+  }, [provider, editor, onFirstSync, onPresence, onSynced, onStats])
 
   // find (Ctrl+F) and replace (Ctrl+H) while the page or its editor has focus
   const [find, setFind] = useState<{ replace: boolean; initial: string } | null>(null)
   const container = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.altKey || !editor) return
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || !editor || !synced) return
       const key = e.key.toLowerCase()
       if (key !== 'f' && key !== 'h') return
       const active = document.activeElement
@@ -298,7 +412,7 @@ function LiveEditor({ pageId, user, editable, onPresence, onSynced, onCommentCli
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [editor])
+  }, [editor, synced])
 
   // blocks changed since the last visit, once the document is there
   const highlightKey = (highlightBlocks ?? []).join(',')
@@ -311,9 +425,13 @@ function LiveEditor({ pageId, user, editable, onPresence, onSynced, onCommentCli
   const { hash } = useLocation()
   useEffect(() => {
     if (!synced || !hash || !editor) return
+    // the preview did so a while ago: the reader may have scrolled on since
+    const before = previewRevealed.current
+    previewRevealed.current = 0
+    if (before && Date.now() - before > 2000) return
     const t = setTimeout(() => revealAnchor(editor.view, hash), 60)
     return () => clearTimeout(t)
-  }, [synced, hash, editor])
+  }, [synced, hash, editor, previewRevealed])
 
   // copy a link to a block: the drag handle (editing) or a hover button (reading)
   const toast = useToast()
@@ -342,6 +460,7 @@ function LiveEditor({ pageId, user, editable, onPresence, onSynced, onCommentCli
   }
 
   // in-app navigation for internal links; inline comment clicks
+  const { openHref, onLinkClick } = useContentLinks(editor)
   const onClick = (e: React.MouseEvent) => {
     const target = e.target as HTMLElement
     const commentEl = target.closest<HTMLElement>('[data-inline-comment]')
@@ -350,27 +469,7 @@ function LiveEditor({ pageId, user, editable, onPresence, onSynced, onCommentCli
       onCommentClick(commentEl.dataset.inlineComment)
       return
     }
-    // @mentions open the person's profile (while editing: Ctrl/Cmd+click, like links)
-    const mention = target.closest('[data-type="mention"]') as HTMLElement | null
-    if (mention?.dataset.id && (!editor?.isEditable || e.metaKey || e.ctrlKey)) {
-      e.preventDefault()
-      navigate(`/people/${mention.dataset.id}`)
-      return
-    }
-    const a = target.closest('a') as HTMLAnchorElement | null
-    if (!a || !a.getAttribute('href')) return
-    const href = a.getAttribute('href')!
-    if (editor?.isEditable && !(e.metaKey || e.ctrlKey)) return // editing: Ctrl/Cmd+click follows links (or the link menu)
-    e.preventDefault()
-    openHref(href)
-  }
-
-  const openHref = (href: string) => {
-    if (href.startsWith('/') && !href.startsWith('/api/')) navigate(href)
-    else if (href.startsWith('#')) {
-      if (editor && revealAnchor(editor.view, href)) history.replaceState(history.state, '', href)
-    }
-    else window.open(href, '_blank', 'noopener,noreferrer')
+    onLinkClick(e)
   }
 
   const [linkDialog, setLinkDialog] = useState(false)
@@ -407,8 +506,7 @@ function LiveEditor({ pageId, user, editable, onPresence, onSynced, onCommentCli
         </div>
       ))}
       {find && editor && <FindBar key={`${isEditable && find.replace}-${find.initial}`} editor={editor} withReplace={isEditable && find.replace} initial={find.initial} onClose={() => setFind(null)} />}
-      {!synced && <Loading text={status === 'disconnected' ? tr('Reconnecting…') : undefined} />}
-      {editor && (
+      {editor && synced && (
         <BubbleMenu editor={editor} className="floating-menu" shouldShow={({ editor, state }) => !state.selection.empty && !findKey.getState(state)?.query && (editor.isEditable || !!onRequestComment) && !editor.isActive('image') && !(state.selection instanceof CellSelection) && !(state.selection instanceof NodeSelection && state.selection.node.isBlock && state.selection.node.isAtom)}>
           <div className="bubble">
             {isEditable && (
@@ -475,7 +573,8 @@ function LiveEditor({ pageId, user, editable, onPresence, onSynced, onCommentCli
           <Link2 size={13} />
         </button>
       )}
-      <EditorContent editor={editor} />
+      {/* until then the preview is in its place */}
+      {synced && <EditorContent editor={editor} />}
       {/* clicking the empty space below the document puts the cursor at the end */}
       <div
         style={{ minHeight: 120, cursor: isEditable ? 'text' : 'default' }}
