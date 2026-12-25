@@ -403,7 +403,8 @@ a.roadmap-bar:hover { box-shadow: inset 0 0 0 2px rgb(0 0 0 / .25); }
 .editor-toolbar .spacer { flex: 1; }
 .editor-toolbar-show { position: sticky; top: var(--page-header-h, 47px); z-index: 4; display: flex; justify-content: flex-end; height: 0; }
 .editor-toolbar-show .icon-btn { margin-top: -34px; }
-@media (max-width: 640px) { .editor-toolbar, .editor-toolbar-show { display: none; } }
+.editor-toolbar-waiting { min-height: 38px; gap: 8px; padding-inline: 10px; color: var(--text-faint); font-size: 13px; }
+@media (max-width: 640px) { .editor-toolbar:not(.slow), .editor-toolbar-show { display: none; } }
 /* selection and table menus float above the sticky toolbar and page header */
 .floating-menu { z-index: 10; }
 .bubble { display: flex; align-items: center; gap: 2px; padding: 3px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow); }

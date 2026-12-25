@@ -1095,6 +1095,69 @@ test('a link to a block opens the page at that block', async ({ browser }) => {
   await ctx.close()
 })
 
+test('a page can be read before its live connection is there', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const page = await ctx.newPage()
+  const rows = Array.from({ length: 60 }, (_, i) => `Line ${i + 1} of the text`).join('\n\n')
+  const created = await ctx.request.post('/api/pages', {
+    headers: { 'x-wikicraft': '1' },
+    data: { spaceKey: 'PRODUCT', title: 'Slow connection', markdown: `Start\n\n[Roadmap](${pageUrl})\n\n${rows}\n\n## Far down\n\nThe end` },
+  })
+  expect(created.status()).toBe(201)
+  const { id } = await created.json()
+  // the connection only opens when the test says so
+  let connect = () => {}
+  let gate = Promise.resolve()
+  const hold = () => { gate = new Promise((resolve) => { connect = resolve }) }
+  await page.routeWebSocket(/\/collab$/, async (ws) => {
+    await gate
+    ws.connectToServer()
+  })
+  const text = page.locator('.ProseMirror')
+  const scrolled = () => page.evaluate(() => Math.max(...[...document.querySelectorAll('*')].map((e) => (e.closest('.sidebar') ? 0 : e.scrollTop))))
+
+  hold()
+  await page.goto(`/pages/${id}`)
+  await expect(text).toContainText('Line 60 of the text')
+  await expect(text).toHaveAttribute('contenteditable', 'false')
+  await expect(page.locator('.editor-toolbar-waiting')).toHaveText('Connecting…')
+  // the live document takes over where the reader is, with the text once
+  await text.getByText('Line 40 of the text').scrollIntoViewIfNeeded()
+  const before = await scrolled()
+  expect(before).toBeGreaterThan(100)
+  const top = (await text.getByText('Line 40 of the text').boundingBox())!.y
+  connect()
+  await expect(text).toHaveAttribute('contenteditable', 'true')
+  await expect(page.locator('.editor-toolbar-waiting')).toHaveCount(0)
+  await expect(text.getByText('Line 40 of the text')).toHaveCount(1)
+  expect(Math.abs((await text.getByText('Line 40 of the text').boundingBox())!.y - top)).toBeLessThan(5)
+  await text.getByText('Start', { exact: true }).click()
+  await page.keyboard.press('End')
+  await page.keyboard.type(' typed live')
+  await expect(text).toContainText('Start typed live')
+
+  // away and back, again without a connection: what was typed is there, and links work
+  await page.locator('.tree-row', { hasText: 'Roadmap 2027' }).click()
+  await expect(text).toContainText('ship the mobile app')
+  hold()
+  await page.locator('.tree-row', { hasText: 'Slow connection' }).click()
+  await expect(text).toContainText('Start typed live')
+  await expect(text).toHaveAttribute('contenteditable', 'false')
+  await text.getByRole('link', { name: 'Roadmap' }).click()
+  await expect(text).toContainText('ship the mobile app')
+  connect()
+
+  // an anchor in the address works too
+  hold()
+  await page.goto('/spaces')
+  await page.goto(`/pages/${id}#far-down`)
+  await expect(text.getByRole('heading', { name: 'Far down' })).toBeInViewport()
+  await expect(text).toHaveAttribute('contenteditable', 'false')
+  connect()
+  await ctx.request.delete(`/api/pages/${id}`, { headers: { 'x-wikicraft': '1' } })
+  await ctx.close()
+})
+
 test('two people edit the same page live', async ({ browser }) => {
   const ownerCtx = await browser.newContext({ storageState: ownerState })
   const owner = await ownerCtx.newPage()
