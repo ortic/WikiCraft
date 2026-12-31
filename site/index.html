@@ -372,11 +372,11 @@
         </div>
 
         <div class="panel" role="tabpanel" id="panel-docker" aria-labelledby="tab-docker">
-          <div class="code"><button class="copy" type="button" aria-label="Copy commands"><svg class="icon"><use href="#i-copy"/></svg></button><pre><code>git clone https://github.com/ortic/WikiCraft.git
-cd WikiCraft
-export WIKICRAFT_DB_PASSWORD=$(openssl rand -hex 16)
-docker compose up -d   <span class="c"># builds the image on first start</span></code></pre></div>
-          <p>Then open <a href="http://localhost:8787">http://localhost:8787</a>. The compose file starts PostgreSQL 17 with pgvector and keeps data in two volumes. Without <code>WIKICRAFT_DB_PASSWORD</code> the database password is <code>change-me</code>.</p>
+          <div class="code"><button class="copy" type="button" aria-label="Copy commands"><svg class="icon"><use href="#i-copy"/></svg></button><pre><code>mkdir wikicraft &amp;&amp; cd wikicraft
+curl -LO https://github.com/ortic/WikiCraft/releases/latest/download/docker-compose.yml
+echo "WIKICRAFT_DB_PASSWORD=$(openssl rand -hex 16)" &gt; .env
+docker compose up -d</code></pre></div>
+          <p>Then open <a href="http://localhost:8787">http://localhost:8787</a>. The compose file starts the latest release with PostgreSQL 17 and pgvector and keeps data in two volumes. Keep the file <code>.env</code>: it has the database password. The <a href="https://github.com/ortic/WikiCraft/releases">releases</a> also have Linux binaries.</p>
         </div>
 
         <div class="panel" role="tabpanel" id="panel-source" aria-labelledby="tab-source" hidden>
